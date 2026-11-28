@@ -32,7 +32,9 @@ import com.google.zxing.common.DetectorResult;
 import com.google.zxing.qrcode.decoder.Decoder;
 import com.google.zxing.qrcode.decoder.QRCodeDecoderMetaData;
 import com.google.zxing.qrcode.detector.Detector;
+import com.google.zxing.qrcode.detector.FinderPatternInfo;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -67,16 +69,81 @@ public class QRCodeReader implements Reader {
   @Override
   public final Result decode(BinaryBitmap image, Map<DecodeHintType,?> hints)
       throws NotFoundException, ChecksumException, FormatException {
-    DecoderResult decoderResult;
-    ResultPoint[] points;
+    DecoderResult decoderResult = null;
+    ResultPoint[] points = null;
     if (hints != null && hints.containsKey(DecodeHintType.PURE_BARCODE)) {
       BitMatrix bits = extractPureBits(image.getBlackMatrix());
       decoderResult = decoder.decode(bits, hints);
       points = NO_POINTS;
     } else {
-      DetectorResult detectorResult = new Detector(image.getBlackMatrix()).detect(hints);
-      decoderResult = decoder.decode(detectorResult.getBits(), hints);
-      points = detectorResult.getPoints();
+      Detector detector = new Detector(image.getBlackMatrix());
+      FinderPatternInfo info = detector.detectFinderPatterns(hints);
+      float moduleSize = detector.estimateModuleSize(info);
+      float fpModuleSize = (info.getTopLeft().getEstimatedModuleSize()
+          + info.getTopRight().getEstimatedModuleSize()
+          + info.getBottomLeft().getEstimatedModuleSize()) / 3.0f;
+
+      List<int[]> candDims = new ArrayList<>(6);
+      List<Float> candModSizes = new ArrayList<>(6);
+      if (moduleSize >= 1.0f) {
+        int primaryDim = detector.estimateDimension(info, moduleSize);
+        addCandidate(candDims, candModSizes, primaryDim, moduleSize);
+        addCandidate(candDims, candModSizes, primaryDim - 4, moduleSize);
+        addCandidate(candDims, candModSizes, primaryDim + 4, moduleSize);
+        addCandidate(candDims, candModSizes, primaryDim - 8, moduleSize);
+        addCandidate(candDims, candModSizes, primaryDim + 8, moduleSize);
+      }
+      if (fpModuleSize >= 1.0f) {
+        int fpDim = detector.estimateDimension(info, fpModuleSize);
+        addCandidate(candDims, candModSizes, fpDim, fpModuleSize);
+      }
+      if (candDims.isEmpty()) {
+        throw NotFoundException.getNotFoundInstance();
+      }
+
+      Exception firstFailure = null;
+      for (int i = 0; i < candDims.size(); i++) {
+        int dim = candDims.get(i)[0];
+        float modSize = candModSizes.get(i);
+        DetectorResult detectorResult = null;
+        try {
+          detectorResult = detector.processFinderPatternInfo(info, dim, modSize, true);
+          decoderResult = decoder.decode(detectorResult.getBits(), hints);
+          points = detectorResult.getPoints();
+          break;
+        } catch (NotFoundException ignored) {
+          // Try without alignment pattern or next candidate
+        } catch (FormatException | ChecksumException e) {
+          if (firstFailure == null) {
+            firstFailure = e;
+          }
+        }
+
+        if (detectorResult == null || detectorResult.getPoints().length > 3) {
+          try {
+            detectorResult = detector.processFinderPatternInfo(info, dim, modSize, false);
+            decoderResult = decoder.decode(detectorResult.getBits(), hints);
+            points = detectorResult.getPoints();
+            break;
+          } catch (NotFoundException ignored) {
+            // Try next candidate
+          } catch (FormatException | ChecksumException e) {
+            if (firstFailure == null) {
+              firstFailure = e;
+            }
+          }
+        }
+      }
+
+      if (decoderResult == null) {
+        if (firstFailure instanceof FormatException) {
+          throw (FormatException) firstFailure;
+        }
+        if (firstFailure instanceof ChecksumException) {
+          throw (ChecksumException) firstFailure;
+        }
+        throw NotFoundException.getNotFoundInstance();
+      }
     }
 
     // If the code was mirrored: swap the bottom-left and the top-right points.
@@ -102,6 +169,19 @@ public class QRCodeReader implements Reader {
     result.putMetadata(ResultMetadataType.ERRORS_CORRECTED, decoderResult.getErrorsCorrected());
     result.putMetadata(ResultMetadataType.SYMBOLOGY_IDENTIFIER, "]Q" + decoderResult.getSymbologyModifier());
     return result;
+  }
+
+  private static void addCandidate(List<int[]> dims, List<Float> modSizes, int dimension, float moduleSize) {
+    if (dimension < 21 || dimension > 177 || (dimension & 0x03) != 1) {
+      return;
+    }
+    for (int i = 0; i < dims.size(); i++) {
+      if (dims.get(i)[0] == dimension) {
+        return;
+      }
+    }
+    dims.add(new int[]{dimension});
+    modSizes.add(moduleSize);
   }
 
   @Override
