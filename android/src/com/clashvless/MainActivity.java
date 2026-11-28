@@ -391,6 +391,7 @@ public class MainActivity extends Activity {
                 head.addView(proxyChip, lp);
             }
             if (name.equals(tun)) head.addView(tintChip("VPN", ACCENT));
+            else head.addView(useForVpnButton(name));
             box.addView(head);
             box.addView(text(address + (hop > 0 ? "  |  first hop :" + hop : ""), 12, MUTED, false));
             Object[] state = liveState(true, liveSlot(s, name));
@@ -1115,9 +1116,9 @@ public class MainActivity extends Activity {
             LinearLayout slot = card(titleRow, null);
             JSONObject live = liveSlot(s, name);
             slot.addView(slotStatus(sl.optBoolean("enabled"), live, sl.optInt("port"), hopPort(st, si), "proxy".equals(sl.optString("type"))), topMargin(10));
-            Button vpnBtn = btn(name.equals(tunSlot) ? "Selected for VPN" : "Use for VPN", false,
-                    name.equals(tunSlot) ? () -> {} : () -> Ctl.patch("tun_slot", name));
+            Button vpnBtn = useForVpnButton(name);
             if (name.equals(tunSlot)) {
+                vpnBtn.setText("Selected for VPN");
                 vpnBtn.setEnabled(false);
                 vpnBtn.setTextColor(ACCENT);
             }
@@ -2547,6 +2548,12 @@ public class MainActivity extends Activity {
         view.setPadding(0, dp(2), 0, dp(2));
         if (bold) view.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         return view;
+    }
+
+    private Button useForVpnButton(String name) {
+        return btn("Use for VPN", false, () -> {
+            if (!Ctl.patch("tun_slot", name)) toast("Could not select " + name + ". Try again.");
+        });
     }
 
     private Button btn(String label, boolean primary, Runnable action) {

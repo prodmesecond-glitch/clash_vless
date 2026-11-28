@@ -15,9 +15,8 @@ public class VpnTileService extends TileService {
     @Override
     public void onStartListening() {
         super.onStartListening();
-        Ctl.start(this);
+        // The off state is local. The VPN service starts the status stream when it connects.
         Ctl.tileListener = stateChanged -> updateTile();
-        Ctl.wake();
         updateTile();
     }
 
