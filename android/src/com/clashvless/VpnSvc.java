@@ -29,17 +29,28 @@ public class VpnSvc extends VpnService {
     static volatile VpnSvc instance;
 
     private ParcelFileDescriptor tun;
+    private volatile boolean active;
+    private volatile boolean lastOnline;
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         instance = this;
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            if (running) {
+                running = false;
+                lastOnline = false;
+                Ctl.notificationListener = null;
+                Ctl.changed();
+                VpnTileService.refresh(this);
+            }
             new Thread(this::shutdown).start();
             return START_NOT_STICKY;
         }
         foreground();
         if (!running) {
             running = true;
+            active = true;
+            lastOnline = false;
             Ctl.status = null;
             Ctl.start(this);
             Ctl.notificationListener = stateChanged -> updateNotification();
@@ -95,9 +106,15 @@ public class VpnSvc extends VpnService {
     private void updateNotification() {
         if (!running) return;
         getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, buildNotification());
+        boolean online = VpnTileService.isOnline(running, Ctl.status);
+        if (online != lastOnline) {
+            lastOnline = online;
+            VpnTileService.refresh(this);
+        }
     }
 
     private synchronized void startup() {
+        if (!running) return;
         try {
             String sock = new File(getCacheDir(), "tun.sock").getAbsolutePath();
             Core.startDaemon(this, sock);
@@ -161,8 +178,10 @@ public class VpnSvc extends VpnService {
     }
 
     synchronized void shutdown() {
-        boolean was = running;
+        boolean was = active || running;
+        active = false;
         running = false;
+        lastOnline = false;
         Ctl.notificationListener = null;
         Ctl.changed();
         VpnTileService.refresh(this);
