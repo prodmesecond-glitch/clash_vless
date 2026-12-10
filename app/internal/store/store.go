@@ -261,7 +261,7 @@ type State struct {
 const DefaultUA = "Happ/3.13.0"
 
 // Version is the app version, shown in the TUI header and `version` command.
-const Version = "0.36.0"
+const Version = "0.37.0"
 
 func Dir() (string, error) {
 	base, err := os.UserConfigDir()

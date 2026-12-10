@@ -1027,7 +1027,7 @@ func (m *model) footer() string {
 	case tabSubs:
 		ctx = keyStyle.Render("a") + " add  " + keyStyle.Render("enter") + " expand / use-as-hop  " + keyStyle.Render("s") + " use-sub  " + keyStyle.Render("d") + " del  " + keyStyle.Render("space") + " auto  "
 	case tabMain:
-		ctx = keyStyle.Render("a") + " add  " + keyStyle.Render("e") + " enable  " + keyStyle.Render("w") + " w/o-hop  " + keyStyle.Render("d") + " del  "
+		ctx = keyStyle.Render("a") + " add  " + keyStyle.Render("e") + " enable  " + keyStyle.Render("w") + " w/o-hop  " + keyStyle.Render("d") + " del  " + keyStyle.Render("c") + " copy  "
 	case tabConfig:
 		ctx = keyStyle.Render("enter") + " type  " + keyStyle.Render("←→") + " nudge  "
 	}
@@ -1381,7 +1381,7 @@ func (m *model) mainView() string {
 	case inputSlotPort:
 		b.WriteString("\n" + sectionStyle.Render("slot SOCKS port: ") + m.inputBuf + "▏")
 	}
-	b.WriteString("\n" + dimStyle.Render("  ") + keyStyle.Render("s") + dimStyle.Render(" add slot · ") + keyStyle.Render("a") + dimStyle.Render(" add exit · ") + keyStyle.Render("p") + dimStyle.Render(" port · ") + keyStyle.Render("t") + dimStyle.Render(" TUN slot · ") + keyStyle.Render("e") + dimStyle.Render(" enable · ") + keyStyle.Render("w") + dimStyle.Render(" w/o-hop · ") + keyStyle.Render("d") + dimStyle.Render(" delete"))
+	b.WriteString("\n" + dimStyle.Render("  ") + keyStyle.Render("s") + dimStyle.Render(" add slot · ") + keyStyle.Render("a") + dimStyle.Render(" add exit · ") + keyStyle.Render("p") + dimStyle.Render(" port · ") + keyStyle.Render("t") + dimStyle.Render(" TUN slot · ") + keyStyle.Render("e") + dimStyle.Render(" enable · ") + keyStyle.Render("w") + dimStyle.Render(" w/o-hop · ") + keyStyle.Render("d") + dimStyle.Render(" delete · ") + keyStyle.Render("c") + dimStyle.Render(" copy URL"))
 	return b.String()
 }
 
@@ -1501,6 +1501,9 @@ func slotLiveLabel(s engine.SlotStatus) string {
 	}
 }
 
+// writeClipboard is a var so tests can stub it without touching the host clipboard.
+var writeClipboard = systemWriteClipboard
+
 func (m *model) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	rows := m.mainRows()
 	n := len(rows)
@@ -1565,8 +1568,57 @@ func (m *model) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		} else {
 			m.busy = "can't remove the last slot"
 		}
+	case "c":
+		m.copySelectedURL(cur)
 	}
 	return m, nil
+}
+
+// copySelectedURL copies the selected main's config URL, or every exit URL of
+// the selected slot (newline-joined) when a slot header is under the cursor.
+func (m *model) copySelectedURL(cur mainRow) {
+	if cur.slot < 0 || cur.slot >= len(m.st.Slots) {
+		m.busy = "no slot selected"
+		return
+	}
+	sl := &m.st.Slots[cur.slot]
+	var urls []string
+	if cur.main >= 0 {
+		if cur.main >= len(sl.Mains) {
+			m.busy = "no exit selected"
+			return
+		}
+		if u := strings.TrimSpace(sl.Mains[cur.main].URL); u != "" {
+			urls = append(urls, u)
+		}
+	} else {
+		for _, mn := range sl.Mains {
+			if u := strings.TrimSpace(mn.URL); u != "" {
+				urls = append(urls, u)
+			}
+		}
+	}
+	if len(urls) == 0 {
+		if cur.main >= 0 {
+			m.busy = "no URL to copy"
+		} else {
+			m.busy = "slot has no exits to copy"
+		}
+		return
+	}
+	text := urls[0]
+	note := "copied URL"
+	if cur.main >= 0 {
+		note = "copied config URL"
+	} else if len(urls) > 1 {
+		text = strings.Join(urls, "\n")
+		note = fmt.Sprintf("copied %d URLs", len(urls))
+	}
+	if err := writeClipboard(text); err != nil {
+		m.busy = "copy failed: " + err.Error()
+		return
+	}
+	m.busy = note
 }
 
 func (m *model) toggleMain(slotIdx, mainIdx int, enable bool) {

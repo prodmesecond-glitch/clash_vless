@@ -1,6 +1,9 @@
 package tui
 
 import (
+	"errors"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -122,5 +125,123 @@ func TestProxySlotTypeAndInputModes(t *testing.T) {
 	view := m.proxyManualView()
 	if view == "" {
 		t.Fatal("empty manual view")
+	}
+}
+
+var ansiRE = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+// copyTestModel builds slots with a known row layout for the Main tab:
+// 0 hdr main, 1 vless exit | 2 hdr res, 3 socks exit, 4 http exit | 5 hdr empty | 6 hdr blank, 7 blank exit.
+func copyTestModel() *model {
+	return &model{
+		tab: tabMain,
+		st: &store.State{
+			ListenPort: 2084,
+			Slots: []store.Slot{
+				{Name: "main", Port: 2084, Enabled: true, Mains: []store.Main{
+					{Name: "node1", URL: "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=reality&type=tcp#node1", Enabled: true, AllowNoHop: true},
+				}},
+				{Name: "res", Type: store.SlotTypeProxy, Port: 2086, Enabled: true, Mains: []store.Main{
+					{Name: "socks", URL: "socks5://alice:secret@proxy.example:1080", Enabled: true, AllowNoHop: true},
+					{Name: "http", URL: "http://bob:pw@proxy.example:8080", Enabled: true},
+				}},
+				{Name: "empty", Port: 2088, Enabled: true},
+				{Name: "blank", Port: 2090, Enabled: true, Mains: []store.Main{
+					{Name: "bad", URL: "   ", Enabled: true},
+				}},
+			},
+		},
+	}
+}
+
+func TestCopyConfigURL(t *testing.T) {
+	m := copyTestModel()
+	const (
+		vlessURL = "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=reality&type=tcp#node1"
+		socksURL = "socks5://alice:secret@proxy.example:1080"
+		httpURL  = "http://bob:pw@proxy.example:8080"
+	)
+	var got []string
+	old := writeClipboard
+	writeClipboard = func(s string) error { got = append(got, s); return nil }
+	t.Cleanup(func() { writeClipboard = old })
+
+	// A VLESS exit row copies its exact URL.
+	m.mainCursor = 1
+	m.handleMainKey(runeKey('c'))
+	if len(got) != 1 || got[0] != vlessURL {
+		t.Fatalf("vless row copy = %q, want [%q]", got, vlessURL)
+	}
+	if m.busy != "copied config URL" {
+		t.Errorf("busy after main copy = %q", m.busy)
+	}
+
+	// An HTTP/SOCKS5 proxy exit row copies its exact proxy URL.
+	m.mainCursor = 3
+	m.handleMainKey(runeKey('c'))
+	if len(got) != 2 || got[1] != socksURL {
+		t.Fatalf("socks row copy = %q, want [%q]", got, socksURL)
+	}
+	m.mainCursor = 4
+	m.handleMainKey(runeKey('c'))
+	if len(got) != 3 || got[2] != httpURL {
+		t.Fatalf("http row copy = %q, want [%q]", got, httpURL)
+	}
+
+	// A slot header with one exit copies that single URL.
+	m.mainCursor = 0
+	m.handleMainKey(runeKey('c'))
+	if len(got) != 4 || got[3] != vlessURL {
+		t.Fatalf("single-exit header copy = %q", got)
+	}
+	if m.busy != "copied URL" {
+		t.Errorf("busy after single header = %q", m.busy)
+	}
+
+	// A slot header with several exits joins them with newlines and counts them.
+	m.mainCursor = 2
+	m.handleMainKey(runeKey('c'))
+	if len(got) != 5 || got[4] != socksURL+"\n"+httpURL {
+		t.Fatalf("multi header copy = %q", got[4:])
+	}
+	if m.busy != "copied 2 URLs" {
+		t.Errorf("busy after multi header = %q", m.busy)
+	}
+
+	// An empty slot and a whitespace-only exit URL set busy without calling the clipboard.
+	before := len(got)
+	m.mainCursor = 5
+	m.handleMainKey(runeKey('c'))
+	if m.busy != "slot has no exits to copy" {
+		t.Errorf("busy on empty slot = %q", m.busy)
+	}
+	m.mainCursor = 7
+	m.handleMainKey(runeKey('c'))
+	if m.busy != "no URL to copy" {
+		t.Errorf("busy on blank exit = %q", m.busy)
+	}
+	if len(got) != before {
+		t.Errorf("clipboard called for empty copies: %q", got[before:])
+	}
+
+	// A clipboard failure is surfaced in busy, not swallowed.
+	writeClipboard = func(string) error { return errors.New("boom") }
+	m.mainCursor = 1
+	m.handleMainKey(runeKey('c'))
+	if m.busy != "copy failed: boom" {
+		t.Errorf("busy on clipboard error = %q", m.busy)
+	}
+}
+
+func TestMainViewCopyKeyHint(t *testing.T) {
+	m := copyTestModel()
+	view := ansiRE.ReplaceAllString(m.mainView(), "")
+	if !strings.Contains(view, "c copy URL") {
+		t.Errorf("mainView help bar missing copy hint:\n%s", view)
+	}
+	m.tab = tabMain
+	foot := ansiRE.ReplaceAllString(m.footer(), "")
+	if !strings.Contains(foot, "c copy") {
+		t.Errorf("footer missing copy hint:\n%s", foot)
 	}
 }
