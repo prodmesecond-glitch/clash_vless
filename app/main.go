@@ -491,11 +491,32 @@ func tierConfig(st *store.State, args []string) (mainOB, entryOB json.RawMessage
 		return nil, nil, "", errors.New("no enabled direct (w/o-hop) main — add one: clashvless main add <vless://...>")
 	}
 	m := mains[0]
+	if !chained && st.Only443 {
+		found := false
+		for _, cand := range mains {
+			if ob, e := xray.ExitToOutbound(cand.URL, "main"); e == nil && xray.OutboundPort(ob) == 443 {
+				m, found = cand, true
+				break
+			}
+		}
+		if !found {
+			return nil, nil, "", errors.New("no enabled port-443 direct main (443-only is on)")
+		}
+	}
 	label = "direct (T1) · " + m.Name
 	if chained {
 		n := findNode(st, args[0])
 		if n == nil {
 			return nil, nil, "", fmt.Errorf("no cached node matches %q (fetch first, or try a country/ОБХОД substring)", args[0])
+		}
+		if st.Only443 {
+			port := n.Port
+			if port == 0 {
+				port = xray.OutboundPort(n.Outbound)
+			}
+			if port != 443 {
+				return nil, nil, "", fmt.Errorf("node %q uses port %d (blocked by 443-only)", n.Name, port)
+			}
 		}
 		entryOB = n.Outbound
 		label = n.Name + " → " + m.Name

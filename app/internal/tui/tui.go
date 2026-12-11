@@ -883,6 +883,7 @@ var cfgFields = []cfgField{
 	{"Down threshold", func(st *store.State) int { return eff(st.DownThreshold, 2) }, func(st *store.State, v int) { st.DownThreshold = v }, 1, 10, nil, "fails before switching down"},
 	{"Pin tier", func(st *store.State) int { return st.PinTier }, func(st *store.State, v int) { st.PinTier = v }, 0, 3, pinLabel, "0 = auto cascade"},
 	{"Force hop (skip T1)", func(st *store.State) int { return b2i(st.ForceHop) }, func(st *store.State, v int) { st.ForceHop = v != 0 }, 0, 1, onOff, "always route through a hop — hop test"},
+	{"Port 443 hops only", func(st *store.State) int { return b2i(st.Only443) }, func(st *store.State, v int) { st.Only443 = v != 0 }, 0, 1, onOff, "block non-443 T1 direct and non-443 T2/T3 hops (non-443 main via 443 hop is ok)"},
 	{"TUN mode (all traffic)", func(st *store.State) int { return b2i(st.TunEnabled) }, func(st *store.State, v int) { st.TunEnabled = v != 0 }, 0, 1, onOff, "system-wide capture; daemon must be root/admin"},
 	{"TUN DNS", func(st *store.State) int { return b2i(st.TunDNSDirect) }, func(st *store.State, v int) { st.TunDNSDirect = v != 0 }, 0, 1, dnsModeLabel, "real-net = your LAN resolver off-tun · static routed = via the exit"},
 	{"TUN LAN bypass", func(st *store.State) int { return b2i(st.TunBypassLAN()) }, func(st *store.State, v int) { st.TunTunnelLAN = v == 0 }, 0, 1, onOff, "keep private/LAN IPs off the tunnel — local-only resources (intranet, NAS) stay reachable"},
@@ -1055,6 +1056,9 @@ func (m *model) statusView() string {
 	conn := sectionStyle.Render("CONNECTION") + "\n" + activeLine(s)
 	if m.st.ForceHop {
 		conn += "\n" + keyStyle.Render("force-hop on") + dimStyle.Render("  skipping direct T1")
+	}
+	if m.st.Only443 {
+		conn += "\n" + keyStyle.Render("443-only on") + dimStyle.Render("  blocking non-443 first hops")
 	}
 	if s.Note != "" {
 		conn += "\n" + dimStyle.Render(s.Note)

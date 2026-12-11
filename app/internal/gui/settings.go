@@ -75,6 +75,7 @@ func (d *dashboard) settingsView() fyne.CanvasObject {
 			panel("Automatic failover", "Route selection, health checks, and recovery",
 				d.selectSetting("Pin tier", "pin_tier", strconv.Itoa(d.state.PinTier), []string{"0", "1", "2", "3"}, map[string]string{"0": "Automatic", "1": "T1 · Direct", "2": "T2 · Country", "3": "T3 · Bypass"}),
 				d.boolSetting("Force a hop · skip T1", "force_hop", d.state.ForceHop, true, false),
+				d.boolSetting("Port 443 hops only", "only_443", d.state.Only443, true, false),
 				d.numberSetting("Probe interval · seconds", "interval_s", effective(d.state.Interval, 12), 2, 600, false),
 				d.numberSetting("Egress timeout · seconds", "timeout_s", effective(d.state.Timeout, 6), 1, 60, false),
 				d.numberSetting("Recovery threshold", "up_threshold", effective(d.state.UpThreshold, 3), 1, 10, false),

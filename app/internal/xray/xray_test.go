@@ -151,3 +151,29 @@ func TestProxyOutboundsLoadInXray(t *testing.T) {
 		}
 	}
 }
+
+func TestOutboundPort(t *testing.T) {
+	vless443, err := VlessToOutbound("vless://11111111-1111-1111-1111-111111111111@a.example:443?security=none&type=tcp", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy8443, err := ProxyToOutbound("socks5://user:pass@1.2.3.4:8443", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		raw  json.RawMessage
+		want int
+	}{
+		{"vless vnext", vless443, 443},
+		{"socks servers", proxy8443, 8443},
+		{"flat v5 settings.port", json.RawMessage(`{"protocol":"vless","settings":{"address":"h.example","port":2053,"id":"u"}}`), 2053},
+		{"invalid json", json.RawMessage(`{bad`), 0},
+	}
+	for _, tc := range cases {
+		if got := OutboundPort(tc.raw); got != tc.want {
+			t.Errorf("%s: OutboundPort() = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}

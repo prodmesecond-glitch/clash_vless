@@ -2043,6 +2043,7 @@ public class MainActivity extends Activity {
             String[] tiers = {"Automatic", "T1 | Direct", "T2 | Country", "T3 | Bypass"};
             chooseRow(failover, "Pin tier", tiers[st.optInt("pin_tier")], "Pin tier", tiers, which -> Ctl.patch("pin_tier", which));
             boolRow(failover, st, "Force a hop | skip T1", "force_hop", false);
+            boolRow(failover, st, "Port 443 hops only", "only_443", false);
             body.addView(failover);
 
             LinearLayout network = card("Local listeners", "Slot ports are set per slot in Exit routes");

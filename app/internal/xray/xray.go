@@ -611,6 +611,36 @@ func stripFlow(ob map[string]any) {
 	}
 }
 
+// OutboundPort extracts the remote server port from an xray outbound JSON
+// object (vnext[0].port for vless/vmess, servers[0].port for trojan/ss/socks/http,
+// or top-level settings.port for flat v5 configs). Returns 0 if unavailable.
+func OutboundPort(raw json.RawMessage) int {
+	var ob struct {
+		Settings struct {
+			Port  int `json:"port"`
+			Vnext []struct {
+				Port int `json:"port"`
+			} `json:"vnext"`
+			Servers []struct {
+				Port int `json:"port"`
+			} `json:"servers"`
+		} `json:"settings"`
+	}
+	if err := json.Unmarshal(raw, &ob); err != nil {
+		return 0
+	}
+	if len(ob.Settings.Vnext) > 0 && ob.Settings.Vnext[0].Port > 0 {
+		return ob.Settings.Vnext[0].Port
+	}
+	if len(ob.Settings.Servers) > 0 && ob.Settings.Servers[0].Port > 0 {
+		return ob.Settings.Servers[0].Port
+	}
+	if ob.Settings.Port > 0 {
+		return ob.Settings.Port
+	}
+	return 0
+}
+
 func def(v, fallback string) string {
 	if v == "" {
 		return fallback

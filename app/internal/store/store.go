@@ -204,6 +204,7 @@ type State struct {
 	PinTier       int    `json:"pin_tier"`
 	PinEntry      string `json:"pin_entry"`       // pinned entry node name ("" = auto-select)
 	ForceHop      bool   `json:"force_hop"`       // skip T1 direct — always route through a hop (T2/T3)
+	Only443       bool   `json:"only_443"`        // block non-443 first hops (T1 direct main != 443, T2/T3 entry != 443; non-443 main via 443 entry is OK)
 	FetchProxy    string `json:"fetch_proxy"`     // proxy for subscription fetches (socks5://, http://, or bare host:port=socks5)
 	UseFetchProxy bool   `json:"use_fetch_proxy"` // route fetches through FetchProxy
 	LogLevel      string `json:"log_level"`       // xray verbosity: none|error|warning|info|debug ("" = warning)
@@ -261,7 +262,7 @@ type State struct {
 const DefaultUA = "Happ/3.13.0"
 
 // Version is the app version, shown in the TUI header and `version` command.
-const Version = "0.37.0"
+const Version = "0.38.0"
 
 func Dir() (string, error) {
 	base, err := os.UserConfigDir()

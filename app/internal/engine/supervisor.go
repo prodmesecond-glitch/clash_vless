@@ -96,6 +96,7 @@ type Supervisor struct {
 	status   Status
 	onChange func(Status)
 	onLog    func(loghub.Record)
+	probeFn  func(ctx context.Context, mainOB, entryOB json.RawMessage, timeout time.Duration) (time.Duration, bool) // test hook
 
 	// fastest-first pool ordering, shared by every slot runner.
 	rankedCountry []*store.Node
@@ -151,10 +152,11 @@ type slotRunner struct {
 	live      *Instance
 	liveKey   string
 	liveTier  int
-	liveEntry string
-	liveMain  string
-	liveOB    json.RawMessage // the live main's outbound, to recognise it after edits
-	ss        SlotStatus
+	liveEntry   string
+	liveMain    string
+	liveOB      json.RawMessage // the live main's outbound, to recognise it after edits
+	liveHopPort int             // remote port of the first outbound hop (T1 main or T2/T3 entry)
+	ss          SlotStatus
 
 	mainsSig string // the slot's eligible mains as of the last cycle
 	haveSig  bool
@@ -167,14 +169,15 @@ type slotRunner struct {
 }
 
 type plan struct {
-	tier    int
-	entry   *store.Node
-	main    string
-	mainOB  json.RawMessage
-	config  []byte
-	egress  time.Duration
-	key     string
-	hopOnly bool // serves only the first-hop entry port (main down) — not a full chain
+	tier         int
+	entry        *store.Node
+	main         string
+	mainOB       json.RawMessage
+	firstHopPort int
+	config       []byte
+	egress       time.Duration
+	key          string
+	hopOnly      bool // serves only the first-hop entry port (main down) — not a full chain
 }
 
 // NewSupervisor builds a supervisor. onChange (may be nil) receives a fresh
@@ -522,6 +525,9 @@ func (s *Supervisor) runSpeeds(ctx context.Context) {
 		if len(n.Outbound) == 0 {
 			continue
 		}
+		if s.cfgBool(func(st *store.State) bool { return st.Only443 }) && nodePort(*n) != 443 {
+			continue
+		}
 		mainOB, entryOB := n.Outbound, json.RawMessage(nil)
 		if chained {
 			mainOB, entryOB = ref.ob, n.Outbound
@@ -721,22 +727,30 @@ func (r *slotRunner) cycle(ctx context.Context) {
 		hopMains = sl.HopMains()
 	}
 	pin := r.sup.st.PinEntry
+	only443 := r.sup.st.Only443
 	r.sup.mu.Unlock()
 
 	directOB := r.sup.namedOutbounds(directMains)
+	if only443 {
+		directOB = filterPort443(directOB)
+	}
 	hopOB := r.sup.namedOutbounds(hopMains)
 	sig := mainsSignature(directOB, hopOB)
 	mainsChanged := r.haveSig && sig != r.mainsSig
 	r.mainsSig, r.haveSig = sig, true
 	if len(directOB) == 0 && len(hopOB) == 0 {
 		r.stopLive() // a removed or disabled exit must not keep carrying traffic
-		r.emit(0, "", 0, "no usable main — add/enable one in this slot", "")
+		if only443 && len(directMains) > 0 {
+			r.emit(0, "", 0, "all direct mains blocked by 443-only (no hop-capable main)", "")
+		} else {
+			r.emit(0, "", 0, "no usable main — add/enable one in this slot", "")
+		}
 		return
 	}
 
 	// A pinned node overrides the whole cascade (always a chain: entry → hop main).
 	if pin != "" {
-		r.pinnedCycle(ctx, hopOB, pin)
+		r.pinnedCycle(ctx, hopOB, pin, only443)
 		return
 	}
 
@@ -744,12 +758,14 @@ func (r *slotRunner) cycle(ctx context.Context) {
 
 	r.mu.Lock()
 	curTier, curEntry, hasLive := r.liveTier, r.liveEntry, r.live != nil
-	liveOB, servingHopOnly, liveKey := r.liveOB, r.hopOnly, r.liveKey
+	liveOB, servingHopOnly, liveKey, liveHopPort := r.liveOB, r.hopOnly, r.liveKey, r.liveHopPort
 	r.mu.Unlock()
 
 	// The live main must still be allowed at its tier: deleting, disabling or
-	// demoting it, or a tier pin / force-hop that excludes its tier, retires it now.
-	stale := hasLive && !servingHopOnly && !(curTier >= lo && curTier <= hi && r.followLiveMain(liveOB, curTier, directOB, hopOB))
+	// demoting it, a tier pin / force-hop that excludes its tier, or 443-only
+	// blocking a non-443 first hop retires it now.
+	hopBlocked := only443 && liveHopPort != 443
+	stale := hasLive && !servingHopOnly && (hopBlocked || !(curTier >= lo && curTier <= hi && r.followLiveMain(liveOB, curTier, directOB, hopOB)))
 
 	// Is the current live chain still reaching the internet?
 	var liveLat time.Duration
@@ -767,7 +783,7 @@ func (r *slotRunner) cycle(ctx context.Context) {
 		// instead of waiting for the live chain to fail. The same main on the same
 		// tier stays put, so its entry isn't churned.
 		if mainsChanged {
-			if best, ok := r.bestWorking(ctx, directOB, hopOB, lo, hi); ok && (best.tier != curTier || !bytes.Equal(best.mainOB, liveOB)) {
+			if best, ok := r.bestWorking(ctx, directOB, hopOB, lo, hi, only443); ok && (best.tier != curTier || !bytes.Equal(best.mainOB, liveOB)) {
 				if e := r.apply(best); e != nil {
 					r.applyFailed(best, e)
 					return
@@ -785,7 +801,7 @@ func (r *slotRunner) cycle(ctx context.Context) {
 		// data lands — then it's sticky again (never chasing ping/speed jitter).
 		if !r.liveBySpeed && curTier >= 2 {
 			if r.sup.speedsSwept() { // a full sweep is in — not just the first node or two
-				if best, ok := r.bestWorking(ctx, directOB, hopOB, curTier, curTier); ok {
+				if best, ok := r.bestWorking(ctx, directOB, hopOB, curTier, curTier, only443); ok {
 					var bestSpd float64
 					if best.entry != nil {
 						bestSpd, _ = r.sup.meanSpeed(best.entry.Name)
@@ -807,7 +823,7 @@ func (r *slotRunner) cycle(ctx context.Context) {
 
 		// Only consider switching UP to a strictly better (lower) tier.
 		if curTier > lo {
-			if up, ok := r.bestWorking(ctx, directOB, hopOB, lo, curTier-1); ok {
+			if up, ok := r.bestWorking(ctx, directOB, hopOB, lo, curTier-1, only443); ok {
 				r.upStreak++
 				if r.upStreak >= r.sup.upThresh() {
 					if e := r.apply(up); e != nil {
@@ -850,7 +866,7 @@ func (r *slotRunner) cycle(ctx context.Context) {
 		}
 	}
 
-	if best, ok := r.bestWorking(ctx, directOB, hopOB, lo, hi); ok {
+	if best, ok := r.bestWorking(ctx, directOB, hopOB, lo, hi, only443); ok {
 		if e := r.apply(best); e != nil {
 			r.applyFailed(best, e)
 			return
@@ -861,7 +877,7 @@ func (r *slotRunner) cycle(ctx context.Context) {
 		r.emitPlan(best, "")
 		return
 	}
-	if stale {
+	if stale || (servingHopOnly && hopBlocked) {
 		r.stopLive()
 		liveKey = ""
 	}
@@ -869,7 +885,7 @@ func (r *slotRunner) cycle(ctx context.Context) {
 	// No main exit works via any tier. Keep the first-hop port usable anyway:
 	// serve the best reachable entry node directly on the hop port, so an app
 	// pointed at it still gets out even while the slot's main is down.
-	if r.serveHopOnly(ctx, hopOB, liveKey) {
+	if r.serveHopOnly(ctx, hopOB, liveKey, only443) {
 		return
 	}
 
@@ -926,7 +942,7 @@ const hopOnlyKeyPrefix = "HOP:"
 // slot's own main exit is down. Only slots that actually chain (have a hop-capable
 // main) and expose a distinct hop port qualify. Sticky: if it's already serving
 // an entry whose hop port still egresses, it leaves the instance untouched.
-func (r *slotRunner) serveHopOnly(ctx context.Context, hopOB []namedOB, liveKey string) bool {
+func (r *slotRunner) serveHopOnly(ctx context.Context, hopOB []namedOB, liveKey string, only443 bool) bool {
 	if r.entryPort == 0 || r.entryPort == r.mainPort || len(hopOB) == 0 {
 		return false
 	}
@@ -949,12 +965,16 @@ func (r *slotRunner) serveHopOnly(ctx context.Context, hopOB []namedOB, liveKey 
 		if len(n.Outbound) == 0 {
 			continue
 		}
+		port := nodePort(*n)
+		if only443 && port != 443 {
+			continue
+		}
 		if lat, ok := r.sup.probe(ctx, n.Outbound, nil, r.sup.timeout()); ok {
 			cfg, err := xray.BuildConfig(r.entryPort, n.Outbound, nil, 0, r.sup.loglevel(), r.sup.listen)
 			if err != nil {
 				continue
 			}
-			p := plan{tier: 0, main: n.Name, config: cfg, egress: lat, key: hopOnlyKeyPrefix + n.Name, hopOnly: true}
+			p := plan{tier: 0, main: n.Name, firstHopPort: port, config: cfg, egress: lat, key: hopOnlyKeyPrefix + n.Name, hopOnly: true}
 			if e := r.apply(p); e != nil {
 				continue
 			}
@@ -979,7 +999,7 @@ func (r *slotRunner) serveHopOnly(ctx context.Context, hopOB []namedOB, liveKey 
 // — so the dashboard flapped to "unreachable" while curl through the port worked.
 // Now a cold probe only gates the initial build / a real recovery, with the same
 // downThreshold hysteresis as auto.
-func (r *slotRunner) pinnedCycle(ctx context.Context, hopOB []namedOB, pin string) {
+func (r *slotRunner) pinnedCycle(ctx context.Context, hopOB []namedOB, pin string, only443 bool) {
 	if len(hopOB) == 0 {
 		r.emit(0, "", 0, "pinned "+pin+" needs a hop-capable (non-Vision) main — enable one", "")
 		return
@@ -987,6 +1007,12 @@ func (r *slotRunner) pinnedCycle(ctx context.Context, hopOB []namedOB, pin strin
 	node, ok := r.sup.findNodeByName(pin)
 	if !ok {
 		r.emit(0, "", 0, "pinned node "+pin+" not found (refetch, or unpin in Subs)", "")
+		return
+	}
+	port := nodePort(node)
+	if only443 && port != 443 {
+		r.stopLive()
+		r.emit(0, "", 0, fmt.Sprintf("pinned %s uses port %d (blocked by 443-only)", pin, port), "")
 		return
 	}
 	m := hopOB[0]
@@ -1024,8 +1050,12 @@ func (r *slotRunner) pinnedCycle(ctx context.Context, hopOB []namedOB, pin strin
 		// "DOWN" while curl through the port plainly works is what read as a false
 		// alarm. Truly DOWN only when nothing is serving.
 		r.mu.Lock()
-		haveLive, liveEntry, liveMain, liveTier, prevNote := r.live != nil, r.liveEntry, r.liveMain, r.liveTier, r.ss.Note
+		haveLive, liveEntry, liveMain, liveTier, liveHopPort, prevNote := r.live != nil, r.liveEntry, r.liveMain, r.liveTier, r.liveHopPort, r.ss.Note
 		r.mu.Unlock()
+		if haveLive && only443 && liveHopPort != 443 {
+			r.stopLive()
+			haveLive = false
+		}
 		if haveLive {
 			if wlat, e := EgressThroughSOCKS(ctx, r.mainPort, r.sup.timeout()); e == nil {
 				via := liveEntry
@@ -1060,7 +1090,7 @@ func (r *slotRunner) pinnedCycle(ctx context.Context, hopOB []namedOB, pin strin
 		r.emit(0, "", 0, err.Error(), "")
 		return
 	}
-	p := plan{tier: tier, entry: &node, main: m.name, mainOB: m.ob, config: cfg, egress: lat, key: wantKey}
+	p := plan{tier: tier, entry: &node, main: m.name, mainOB: m.ob, firstHopPort: port, config: cfg, egress: lat, key: wantKey}
 	if e := r.apply(p); e != nil {
 		r.emit(0, "", 0, e.Error(), "")
 		return
@@ -1078,10 +1108,30 @@ func (s *Supervisor) findNodeByName(name string) (store.Node, bool) {
 	return store.Node{}, false
 }
 
-// namedOB pairs a main's label with its resolved xray outbound JSON.
+// namedOB pairs a main's label with its resolved xray outbound JSON and port.
 type namedOB struct {
 	name string
 	ob   json.RawMessage
+	port int
+}
+
+// nodePort returns the node's remote port, falling back to parsing its xray
+// outbound JSON when Node.Port is unset.
+func nodePort(n store.Node) int {
+	if n.Port > 0 {
+		return n.Port
+	}
+	return xray.OutboundPort(n.Outbound)
+}
+
+func filterPort443(obs []namedOB) []namedOB {
+	var out []namedOB
+	for _, m := range obs {
+		if m.port == 443 {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // exitURLPattern finds a URL quoted in a parse error: it carries the exit's UUID or proxy credentials.
@@ -1098,7 +1148,7 @@ func (s *Supervisor) namedOutbounds(mains []store.Main) []namedOB {
 			}
 			continue
 		}
-		out = append(out, namedOB{name: m.Name, ob: ob})
+		out = append(out, namedOB{name: m.Name, ob: ob, port: xray.OutboundPort(ob)})
 	}
 	return out
 }
@@ -1116,24 +1166,27 @@ func (r *slotRunner) speedBacked(p plan) bool {
 
 // bestWorking probes tiers lo..hi top-down and returns the first plan that
 // reaches the internet, using the fastest working main/entry for its tier.
-func (r *slotRunner) bestWorking(ctx context.Context, directOB, hopOB []namedOB, lo, hi int) (plan, bool) {
+func (r *slotRunner) bestWorking(ctx context.Context, directOB, hopOB []namedOB, lo, hi int, only443 bool) (plan, bool) {
 	for tier := lo; tier <= hi; tier++ {
-		if p, ok := r.probeTier(ctx, directOB, hopOB, tier); ok {
+		if p, ok := r.probeTier(ctx, directOB, hopOB, tier, only443); ok {
 			return p, true
 		}
 	}
 	return plan{}, false
 }
 
-func (r *slotRunner) probeTier(ctx context.Context, directOB, hopOB []namedOB, tier int) (plan, bool) {
+func (r *slotRunner) probeTier(ctx context.Context, directOB, hopOB []namedOB, tier int, only443 bool) (plan, bool) {
 	if tier == 1 { // direct: each w/o-hop main (Vision OK), first that egresses
 		for _, m := range directOB {
+			if only443 && m.port != 443 {
+				continue
+			}
 			if lat, ok := r.sup.probe(ctx, m.ob, nil, r.sup.timeout()); ok {
 				cfg, err := xray.BuildConfig(r.mainPort, m.ob, nil, 0, r.sup.loglevel(), r.sup.listen)
 				if err != nil {
 					continue
 				}
-				return plan{tier: 1, main: m.name, mainOB: m.ob, config: cfg, egress: lat, key: "T1:" + m.name}, true
+				return plan{tier: 1, main: m.name, mainOB: m.ob, firstHopPort: m.port, config: cfg, egress: lat, key: "T1:" + m.name}, true
 			}
 		}
 		return plan{}, false
@@ -1146,16 +1199,22 @@ func (r *slotRunner) probeTier(ctx context.Context, directOB, hopOB []namedOB, t
 	}
 	r.sup.mu.Unlock()
 	for _, m := range hopOB {
-		for i, n := range ranked {
-			if i >= maxTryPerTier {
+		tried := 0
+		for _, n := range ranked {
+			port := nodePort(*n)
+			if only443 && port != 443 {
+				continue
+			}
+			if tried >= maxTryPerTier {
 				break
 			}
+			tried++
 			if lat, ok := r.sup.probe(ctx, m.ob, n.Outbound, r.sup.timeout()); ok {
 				cfg, err := xray.BuildConfig(r.mainPort, m.ob, n.Outbound, r.entryPort, r.sup.loglevel(), r.sup.listen)
 				if err != nil {
 					continue
 				}
-				return plan{tier: tier, entry: n, main: m.name, mainOB: m.ob, config: cfg, egress: lat, key: fmt.Sprintf("T%d:%s:%s", tier, m.name, n.Name)}, true
+				return plan{tier: tier, entry: n, main: m.name, mainOB: m.ob, firstHopPort: port, config: cfg, egress: lat, key: fmt.Sprintf("T%d:%s:%s", tier, m.name, n.Name)}, true
 			}
 		}
 	}
@@ -1268,12 +1327,13 @@ func (s *Supervisor) refreshPools(ctx context.Context) {
 func (s *Supervisor) rankPool(ctx context.Context, whitelist bool, sem chan struct{}) []*store.Node {
 	s.mu.Lock()
 	all := s.st.ActiveNodes()
+	only443 := s.st.Only443
 	s.mu.Unlock()
 
 	var nodes []*store.Node
 	for i := range all {
 		n := &all[i]
-		if n.Whitelist == whitelist && len(n.Outbound) > 0 {
+		if n.Whitelist == whitelist && len(n.Outbound) > 0 && (!only443 || nodePort(*n) == 443) {
 			nodes = append(nodes, n)
 		}
 	}
@@ -1355,6 +1415,9 @@ func (a rankKey) less(b rankKey) bool {
 // probe spins a throwaway xray on the probe port for a candidate (entry nil =
 // T1 direct) and returns whether it reaches the internet + the egress latency.
 func (s *Supervisor) probe(ctx context.Context, mainOB, entryOB json.RawMessage, timeout time.Duration) (time.Duration, bool) {
+	if s.probeFn != nil {
+		return s.probeFn(ctx, mainOB, entryOB, timeout)
+	}
 	// A fresh OS-assigned port per probe: a fixed ListenPort+1 silently hard-failed
 	// every probe (→ permanent DOWN) whenever another service already held that port.
 	port, err := freePort()
@@ -1409,7 +1472,7 @@ func (r *slotRunner) apply(p plan) error {
 		entry = p.entry.Name
 	}
 	r.mu.Lock()
-	r.live, r.liveKey, r.liveTier, r.liveEntry, r.liveMain, r.liveOB = inst, p.key, p.tier, entry, p.main, p.mainOB
+	r.live, r.liveKey, r.liveTier, r.liveEntry, r.liveMain, r.liveOB, r.liveHopPort = inst, p.key, p.tier, entry, p.main, p.mainOB, p.firstHopPort
 	r.hopOnly = p.hopOnly
 	r.mu.Unlock()
 	return nil
@@ -1418,7 +1481,7 @@ func (r *slotRunner) apply(p plan) error {
 func (r *slotRunner) stopLive() {
 	r.mu.Lock()
 	old := r.live
-	r.live, r.liveKey, r.liveTier, r.liveEntry, r.liveMain, r.liveOB = nil, "", 0, "", "", nil
+	r.live, r.liveKey, r.liveTier, r.liveEntry, r.liveMain, r.liveOB, r.liveHopPort = nil, "", 0, "", "", nil, 0
 	r.hopOnly = false
 	r.mu.Unlock()
 	if old != nil {
