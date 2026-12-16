@@ -30,7 +30,7 @@ final class Ctl {
         new Thread(() -> {
             while (true) {
                 synchronized (WAKE) { // checked under the lock, so a wake() between check and wait isn't lost
-                    while (!Core.uiVisible && !VpnSvc.running && tileListener == null) {
+                    while (!Core.uiVisible && !VpnSvc.running) {
                         try { WAKE.wait(); } catch (InterruptedException ignored) { }
                     }
                 }

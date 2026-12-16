@@ -73,34 +73,72 @@ public class Detector {
    * @throws FormatException if a QR Code cannot be decoded
    */
   public final DetectorResult detect(Map<DecodeHintType,?> hints) throws NotFoundException, FormatException {
+    FinderPatternInfo info = detectFinderPatterns(hints);
+    return processFinderPatternInfo(info);
+  }
 
+  /**
+   * Locates the three finder patterns in the image without sampling the grid yet.
+   *
+   * @param hints optional hints to detector
+   * @return {@link FinderPatternInfo} for the located finder patterns
+   * @throws NotFoundException if finder patterns cannot be found
+   */
+  public final FinderPatternInfo detectFinderPatterns(Map<DecodeHintType,?> hints) throws NotFoundException {
     resultPointCallback = hints == null ? null :
         (ResultPointCallback) hints.get(DecodeHintType.NEED_RESULT_POINT_CALLBACK);
 
     FinderPatternFinder finder = new FinderPatternFinder(image, resultPointCallback);
-    FinderPatternInfo info = finder.find(hints);
+    return finder.find(hints);
+  }
 
-    return processFinderPatternInfo(info);
+  /**
+   * Estimates the QR module size in pixels from the detected finder patterns.
+   */
+  public final float estimateModuleSize(FinderPatternInfo info) {
+    return calculateModuleSize(info.getTopLeft(), info.getTopRight(), info.getBottomLeft());
+  }
+
+  /**
+   * Estimates the QR matrix dimension (modules per side) for the given finder patterns and module size.
+   */
+  public final int estimateDimension(FinderPatternInfo info, float moduleSize) throws NotFoundException {
+    return computeDimension(info.getTopLeft(), info.getTopRight(), info.getBottomLeft(), moduleSize);
   }
 
   protected final DetectorResult processFinderPatternInfo(FinderPatternInfo info)
       throws NotFoundException, FormatException {
+    float moduleSize = estimateModuleSize(info);
+    if (moduleSize < 1.0f) {
+      throw NotFoundException.getNotFoundInstance();
+    }
+    int dimension = estimateDimension(info, moduleSize);
+    return processFinderPatternInfo(info, dimension, moduleSize, true);
+  }
+
+  /**
+   * Samples the QR grid for a specific candidate dimension, module size, and optional alignment pattern search.
+   */
+  public final DetectorResult processFinderPatternInfo(FinderPatternInfo info,
+                                                       int dimension,
+                                                       float moduleSize,
+                                                       boolean useAlignment)
+      throws NotFoundException, FormatException {
+
+    if (moduleSize < 1.0f || dimension < 21 || dimension > 177 || (dimension & 0x03) != 1) {
+      throw NotFoundException.getNotFoundInstance();
+    }
 
     FinderPattern topLeft = info.getTopLeft();
     FinderPattern topRight = info.getTopRight();
     FinderPattern bottomLeft = info.getBottomLeft();
 
-    float moduleSize = calculateModuleSize(topLeft, topRight, bottomLeft);
-    if (moduleSize < 1.0f) {
-      throw NotFoundException.getNotFoundInstance();
-    }
-    int dimension = computeDimension(topLeft, topRight, bottomLeft, moduleSize);
     Version provisionalVersion = Version.getProvisionalVersionForDimension(dimension);
     int modulesBetweenFPCenters = provisionalVersion.getDimensionForVersion() - 7;
 
     AlignmentPattern alignmentPattern = null;
     // Anything above version 1 has an alignment pattern
-    if (provisionalVersion.getAlignmentPatternCenters().length > 0) {
+    if (useAlignment && provisionalVersion.getAlignmentPatternCenters().length > 0) {
 
       // Guess where a "bottom right" finder pattern would have been
       float bottomRightX = topRight.getX() - topLeft.getX() + bottomLeft.getX();
@@ -199,9 +237,9 @@ public class Detector {
                                       ResultPoint topRight,
                                       ResultPoint bottomLeft,
                                       float moduleSize) throws NotFoundException {
-    int tltrCentersDimension = MathUtils.round(ResultPoint.distance(topLeft, topRight) / moduleSize);
-    int tlblCentersDimension = MathUtils.round(ResultPoint.distance(topLeft, bottomLeft) / moduleSize);
-    int dimension = ((tltrCentersDimension + tlblCentersDimension) / 2) + 7;
+    float horizontal = ResultPoint.distance(topLeft, topRight) / moduleSize;
+    float vertical = ResultPoint.distance(topLeft, bottomLeft) / moduleSize;
+    int dimension = ((MathUtils.round(horizontal) + MathUtils.round(vertical)) / 2) + 7;
     switch (dimension & 0x03) { // mod 4
       case 0:
         dimension++;
@@ -211,7 +249,10 @@ public class Detector {
         dimension--;
         break;
       case 3:
-        throw NotFoundException.getNotFoundInstance();
+        // A screen can render modules a fractional number of pixels wide. Use the
+        // unrounded estimate to choose between the two adjacent legal dimensions.
+        dimension += (horizontal + vertical) / 2.0f + 7 < dimension ? -2 : 2;
+        break;
     }
     return dimension;
   }
